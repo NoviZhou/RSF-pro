@@ -1,0 +1,654 @@
+library(survival)
+library(timeROC)
+
+set.seed(20261119)
+
+years <- c(1, 3, 5)
+B <- 1000L
+
+root <- "H:/Protein_MachineL/3.ML/Fixed_RFS_Pro"
+dir.create(root, recursive = TRUE, showWarnings = FALSE)
+
+## ==========================================================
+## 1. 固定18蛋白及Cox系数
+## ==========================================================
+
+beta <- c(
+  AP2A1    =  0.27453569846,
+  LMNA     =  0.13433536514,
+  GLA      = -0.10022031803,
+  IGF2R    = -0.12801366702,
+  ATP6V1B1 =  0.00040297304,
+  MGMT     =  0.02375142398,
+  CSRP1    = -0.03979118592,
+  HDGF     =  0.23690530667,
+  USP14    =  0.37622792928,
+  CASP6    = -0.18462531767,
+  FSCN1    =  0.25075185280,
+  SLC27A4  =  0.03896052342,
+  VPS36    = -0.20986336805,
+  EPS15L1  =  0.29368132706,
+  MAN1B1   = -0.10693186622,
+  AGO2     =  0.41865867112,
+  PACSIN2  =  0.05786286625,
+  TMED7    = -0.14320379642
+)
+
+genes <- names(beta)
+
+write.csv(
+  data.frame(
+    Protein = genes,
+    Coefficient = as.numeric(beta)
+  ),
+  file.path(root, "Fixed_model_coefficients.csv"),
+  row.names = FALSE
+)
+
+## ==========================================================
+## 2. 读取临床数据
+## ==========================================================
+
+clinical <- list(
+  CPTAC = read.table(
+    "H:/Protein-Recurrence/data/CPTAC/survival.txt",
+    header = TRUE,
+    sep = "\t",
+    check.names = FALSE,
+    stringsAsFactors = FALSE
+  ),
+  Cell = read.table(
+    "H:/Protein-Recurrence/data/Cell/survival.txt",
+    header = TRUE,
+    sep = "\t",
+    check.names = FALSE,
+    stringsAsFactors = FALSE
+  )
+)
+
+## 输出临床列名，用于核对终点列号
+for (n in names(clinical)) {
+  column_names <- data.frame(
+    Column_number = seq_along(clinical[[n]]),
+    Column_name = names(clinical[[n]])
+  )
+  
+  message("\n", n, " 临床列名：")
+  print(column_names)
+  
+  write.csv(
+    column_names,
+    file.path(root, paste0(n, "_Clinical_columns.csv")),
+    row.names = FALSE
+  )
+}
+
+## ==========================================================
+## 3. 读取CPTAC表达数据
+## 假设：行是蛋白，列是样本；第一列为蛋白名称
+## ==========================================================
+
+cptac <- read.table(
+  "H:/Protein-Recurrence/data/CPTAC/expr.txt",
+  header = TRUE,
+  sep = "\t",
+  row.names = 1,
+  check.names = FALSE
+)
+
+x <- as.matrix(cptac)
+
+cptac_expr <- matrix(
+  suppressWarnings(as.numeric(x)),
+  nrow = nrow(x),
+  ncol = ncol(x),
+  dimnames = dimnames(x)
+)
+
+## ==========================================================
+## 4. 读取Cell表达数据
+## 沿用原代码：第2:27列作为样本列
+## ==========================================================
+
+cell <- read.table(
+  "H:/Protein-Recurrence/data/Cell/expr.txt",
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+cell_sample_cols <- 2:27
+
+if (!("Gene names" %in% names(cell))) {
+  stop("Cell表达文件中找不到 Gene names 列。")
+}
+
+if (any(cell_sample_cols > ncol(cell))) {
+  stop("Cell样本列超出文件列数，请检查 cell_sample_cols。")
+}
+
+if (match("Gene names", names(cell)) %in% cell_sample_cols) {
+  stop("Gene names 列被包含在样本列中，请检查 cell_sample_cols。")
+}
+
+write.csv(
+  data.frame(
+    Column_number = cell_sample_cols,
+    Sample_column = names(cell)[cell_sample_cols]
+  ),
+  file.path(root, "Cell_sample_columns_to_verify.csv"),
+  row.names = FALSE
+)
+
+gene_names <- trimws(as.character(cell[["Gene names"]]))
+keep <- !is.na(gene_names) & nzchar(gene_names)
+
+x <- as.matrix(cell[keep, cell_sample_cols, drop = FALSE])
+
+x <- matrix(
+  suppressWarnings(as.numeric(x)),
+  nrow = nrow(x),
+  ncol = ncol(x),
+  dimnames = dimnames(x)
+)
+
+gn <- gene_names[keep]
+ug <- unique(gn)
+
+cell_expr <- matrix(
+  NA_real_,
+  nrow = length(ug),
+  ncol = ncol(x),
+  dimnames = list(ug, colnames(x))
+)
+
+## 沿用原代码：同名蛋白多行时，对每个样本取均值。
+## 若某蛋白在某样本的所有对应行均缺失，结果为NaN，
+## 后续完整病例检查会将该值视为缺失。
+for (k in seq_along(ug)) {
+  xx <- x[gn == ug[k], , drop = FALSE]
+  cell_expr[k, ] <- colMeans(xx, na.rm = TRUE)
+}
+
+expression <- list(
+  CPTAC = cptac_expr,
+  Cell = cell_expr
+)
+
+## ==========================================================
+## 5. 终点配置
+## ==========================================================
+##
+## 以下列号和时间单位沿用你提供的原代码，必须核实：
+## CPTAC：假设原始时间为月，除以12转为年。
+## Cell：假设原始时间为天，除以365.25转为年。
+##
+## Event必须为：0 = 删失，1 = 目标事件。
+##
+## RFS标签仅沿用原代码；如果实际终点是DFS，
+## 请同时修改Analysis及Endpoint对应名称。
+## ==========================================================
+
+cfg <- data.frame(
+  Analysis = c(
+    "CPTAC_RFS",
+    "CPTAC_OS",
+    "Cell_RFS",
+    "Cell_OS"
+  ),
+  Cohort = c(
+    "CPTAC",
+    "CPTAC",
+    "Cell",
+    "Cell"
+  ),
+  Endpoint = c(
+    "RFS",
+    "OS",
+    "RFS",
+    "OS"
+  ),
+  Event_column = c(6, 9, 4, 6),
+  Time_column = c(5, 8, 3, 5),
+  Divisor = c(12, 12, 365.25, 365.25),
+  stringsAsFactors = FALSE
+)
+
+write.csv(
+  cfg,
+  file.path(root, "Endpoint_configuration_to_verify.csv"),
+  row.names = FALSE
+)
+
+all_metrics <- list()
+status_rows <- list()
+
+## ==========================================================
+## 6. 逐队列、逐终点分析
+## ==========================================================
+
+for (i in seq_len(nrow(cfg))) {
+  
+  key <- cfg$Analysis[i]
+  cohort <- cfg$Cohort[i]
+  endpoint <- cfg$Endpoint[i]
+  ec <- cfg$Event_column[i]
+  tc <- cfg$Time_column[i]
+  divisor <- cfg$Divisor[i]
+  
+  message("\n开始分析：", key)
+  
+  outdir <- file.path(root, key)
+  dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+  
+  cl <- clinical[[cohort]]
+  ex <- expression[[cohort]]
+  
+  ## 6.1 检查临床列号
+  if (max(ec, tc) > ncol(cl)) {
+    status_rows[[key]] <- data.frame(
+      Analysis = key,
+      Status = "Skipped: endpoint column out of range"
+    )
+    warning(key, "：终点列号超出临床数据范围。")
+    next
+  }
+  
+  write.csv(
+    data.frame(
+      Analysis = key,
+      Endpoint_label_to_verify = endpoint,
+      ID_column = names(cl)[1],
+      Event_column = names(cl)[ec],
+      Time_column = names(cl)[tc],
+      Time_divisor = divisor
+    ),
+    file.path(outdir, "Endpoint_mapping_to_verify.csv"),
+    row.names = FALSE
+  )
+  
+  ## 6.2 读取并检查患者ID
+  ids <- trimws(as.character(cl[[1]]))
+  id_keep <- !is.na(ids) & nzchar(ids)
+  
+  cl <- cl[id_keep, , drop = FALSE]
+  ids <- ids[id_keep]
+  
+  if (anyDuplicated(ids)) {
+    status_rows[[key]] <- data.frame(
+      Analysis = key,
+      Status = "Skipped: duplicate clinical IDs"
+    )
+    warning(key, "：临床数据存在重复患者ID。")
+    next
+  }
+  
+  if (anyDuplicated(colnames(ex))) {
+    status_rows[[key]] <- data.frame(
+      Analysis = key,
+      Status = "Skipped: duplicate expression sample IDs"
+    )
+    warning(key, "：表达数据存在重复样本ID。")
+    next
+  }
+  
+  if (anyDuplicated(rownames(ex))) {
+    status_rows[[key]] <- data.frame(
+      Analysis = key,
+      Status = "Skipped: duplicate protein names"
+    )
+    warning(key, "：表达数据存在重复蛋白名称。")
+    next
+  }
+  
+  ## 6.3 检查18个蛋白是否全部存在
+  missing_genes <- setdiff(genes, rownames(ex))
+  
+  if (length(missing_genes)) {
+    write.csv(
+      data.frame(Missing_protein = missing_genes),
+      file.path(outdir, "Missing_proteins.csv"),
+      row.names = FALSE
+    )
+    
+    status_rows[[key]] <- data.frame(
+      Analysis = key,
+      Status = "Skipped: missing proteins"
+    )
+    
+    warning(
+      key,
+      "：缺少蛋白，跳过；缺失名单已保存至Missing_proteins.csv。"
+    )
+    next
+  }
+  
+  ## 6.4 匹配临床数据与表达数据
+  matched <- ids[ids %in% colnames(ex)]
+  pos <- match(matched, ids)
+  
+  if (!length(matched)) {
+    status_rows[[key]] <- data.frame(
+      Analysis = key,
+      Status = "Skipped: no matching sample IDs"
+    )
+    warning(key, "：没有匹配的临床与表达样本ID。")
+    next
+  }
+  
+  event_raw <- as.character(cl[[ec]][pos])
+  time_raw <- as.character(cl[[tc]][pos])
+  
+  d <- data.frame(
+    Patient_ID = matched,
+    event = suppressWarnings(as.numeric(event_raw)),
+    time = suppressWarnings(as.numeric(time_raw)) / divisor,
+    stringsAsFactors = FALSE
+  )
+  
+  ## 非缺失事件值必须为0或1。
+  ## 无法转换为数字的值会被记为缺失并在QC中排除。
+  if (any(!is.na(d$event) & !(d$event %in% c(0, 1)))) {
+    status_rows[[key]] <- data.frame(
+      Analysis = key,
+      Status = "Skipped: event not coded 0/1"
+    )
+    warning(key, "：事件列包含非0/1数值，请检查事件编码。")
+    next
+  }
+  
+  ## 按固定蛋白顺序提取表达数据：行=患者，列=蛋白
+  x <- t(ex[genes, matched, drop = FALSE])
+  
+  valid_endpoint <- is.finite(d$time) &
+    d$time >= 0 &
+    !is.na(d$event)
+  
+  valid_expression <- rowSums(!is.finite(x)) == 0
+  keep <- valid_endpoint & valid_expression
+  
+  write.csv(
+    data.frame(
+      Clinical_IDs = length(ids),
+      Matched = nrow(d),
+      Invalid_endpoint = sum(!valid_endpoint),
+      Invalid_expression = sum(!valid_expression),
+      Excluded_any_reason = sum(!keep),
+      Analyzed = sum(keep)
+    ),
+    file.path(outdir, "Data_QC.csv"),
+    row.names = FALSE
+  )
+  
+  d <- d[keep, , drop = FALSE]
+  x <- x[keep, , drop = FALSE]
+  
+  if (nrow(d) < 2L || !any(d$event == 1)) {
+    status_rows[[key]] <- data.frame(
+      Analysis = key,
+      Status = "Skipped: insufficient patients or events"
+    )
+    warning(key, "：可分析患者数或事件数不足。")
+    next
+  }
+  
+  ## ========================================================
+  ## 7. 固定系数计算评分
+  ## ========================================================
+  ##
+  ## 不读取标准化参数，也不对输入数据额外标准化。
+  ## 每位患者的评分 = 18个蛋白表达值与系数乘积之和。
+  ## ========================================================
+  
+  d$RFS_Pro_score <- as.numeric(x %*% beta[genes])
+  
+  if (any(!is.finite(d$RFS_Pro_score))) {
+    status_rows[[key]] <- data.frame(
+      Analysis = key,
+      Status = "Skipped: invalid risk score"
+    )
+    warning(key, "：存在无效风险评分。")
+    next
+  }
+  
+  write.csv(
+    d,
+    file.path(outdir, "Patient_fixed_scores.csv"),
+    row.names = FALSE
+  )
+  
+  ## ========================================================
+  ## 8. 原始样本估计 + 固定模型患者bootstrap
+  ## ========================================================
+  ##
+  ## b=0：原始样本。
+  ## b=1...B：患者有放回重采样。
+  ##
+  ## bootstrap期间不重新拟合模型，也不重新计算系数。
+  ## 这里得到的是固定评分在当前队列中的性能区间，
+  ## 不是重新拟合模型的乐观偏倚校正。
+  ## ========================================================
+  
+  raw <- data.frame(
+    Bootstrap_ID = 0:B,
+    C_index = NA_real_,
+    AUC_1year = NA_real_,
+    AUC_3year = NA_real_,
+    AUC_5year = NA_real_
+  )
+  
+  for (b in 0:B) {
+    
+    if (b == 0L) {
+      z <- d
+    } else {
+      z <- d[
+        sample.int(nrow(d), size = nrow(d), replace = TRUE),
+        ,
+        drop = FALSE
+      ]
+    }
+    
+    ## 8.1 Harrell C-index
+    ## 风险评分越高表示风险越高，因此使用reverse=TRUE。
+    cc <- try(
+      survival::concordance(
+        Surv(time, event) ~ RFS_Pro_score,
+        data = z,
+        reverse = TRUE
+      )$concordance,
+      silent = TRUE
+    )
+    
+    if (
+      !inherits(cc, "try-error") &&
+      length(cc) == 1L &&
+      is.finite(cc)
+    ) {
+      raw$C_index[b + 1L] <- as.numeric(cc)
+    }
+    
+    ## 8.2 1、3、5年time-dependent AUC
+    for (y in years) {
+      
+      cases <- z$event == 1 & z$time <= y
+      controls <- z$time > y
+      
+      if (
+        !any(cases) ||
+        !any(controls) ||
+        length(unique(z$RFS_Pro_score)) < 2L
+      ) {
+        next
+      }
+      
+      rr <- try(
+        timeROC::timeROC(
+          T = z$time,
+          delta = z$event,
+          marker = z$RFS_Pro_score,
+          cause = 1,
+          weighting = "marginal",
+          times = y,
+          ROC = FALSE,
+          iid = FALSE
+        ),
+        silent = TRUE
+      )
+      
+      if (!inherits(rr, "try-error")) {
+        pos_y <- match(y, rr$times)
+        
+        if (
+          !is.na(pos_y) &&
+          length(rr$AUC) >= pos_y &&
+          is.finite(rr$AUC[pos_y])
+        ) {
+          raw[b + 1L, paste0("AUC_", y, "year")] <-
+            as.numeric(rr$AUC[pos_y])
+        }
+      }
+    }
+    
+    if (b > 0L && b %% 100L == 0L) {
+      message(key, " bootstrap：", b, "/", B)
+    }
+  }
+  
+  write.csv(
+    raw,
+    file.path(outdir, "Bootstrap_raw.csv"),
+    row.names = FALSE,
+    na = ""
+  )
+  
+  ## ========================================================
+  ## 9. 汇总性能和bootstrap百分位95% CI
+  ## ========================================================
+  
+  metric_names <- c(
+    "C_index",
+    paste0("AUC_", years, "year")
+  )
+  
+  metric_rows <- list()
+  
+  for (m in metric_names) {
+    
+    estimate <- as.numeric(raw[1, m])
+    values <- raw[-1, m]
+    values <- values[is.finite(values)]
+    
+    ci <- c(NA_real_, NA_real_)
+    
+    ## 至少20次有效重采样才计算百分位区间；
+    ## 有效次数较少时，区间仍可能非常不稳定。
+    if (length(values) >= 20L) {
+      ci <- as.numeric(
+        quantile(values, probs = c(0.025, 0.975))
+      )
+    }
+    
+    metric_rows[[m]] <- data.frame(
+      Cohort = cohort,
+      Endpoint = endpoint,
+      Metric = m,
+      N = nrow(d),
+      Total_events = sum(d$event == 1),
+      Estimate = estimate,
+      CI_lower = ci[1],
+      CI_upper = ci[2],
+      Bootstrap_valid = length(values),
+      Bootstrap_failed = B - length(values)
+    )
+  }
+  
+  metrics <- do.call(rbind, metric_rows)
+  rownames(metrics) <- NULL
+  
+  ## 各时间点的事件数、仍在随访人数及已删失人数
+  horizon_rows <- list()
+  
+  for (j in seq_along(years)) {
+    y <- years[j]
+    
+    horizon_rows[[j]] <- data.frame(
+      Year = y,
+      Events_by_time = sum(d$event == 1 & d$time <= y),
+      Followed_beyond_time = sum(d$time > y),
+      Censored_by_time = sum(d$event == 0 & d$time <= y)
+    )
+  }
+  
+  horizon_counts <- do.call(rbind, horizon_rows)
+  
+  write.csv(
+    metrics,
+    file.path(outdir, "Fixed_model_metrics.csv"),
+    row.names = FALSE,
+    na = ""
+  )
+  
+  write.csv(
+    horizon_counts,
+    file.path(outdir, "Horizon_counts.csv"),
+    row.names = FALSE
+  )
+  
+  all_metrics[[key]] <- metrics
+  
+  status_rows[[key]] <- data.frame(
+    Analysis = key,
+    Status = "Completed; check metric availability"
+  )
+  
+  message("\n", key, " 性能结果：")
+  print(metrics)
+  
+  message("\n", key, " 各时间点人数：")
+  print(horizon_counts)
+  
+  if (any(metrics$Bootstrap_failed > 0.2 * B)) {
+    warning(
+      key,
+      "：至少一个指标的bootstrap失败超过20%，",
+      "请检查样本量、事件数和随访情况。"
+    )
+  }
+}
+
+## ==========================================================
+## 10. 导出跨队列汇总
+## ==========================================================
+
+if (length(all_metrics)) {
+  summary_table <- do.call(rbind, all_metrics)
+  rownames(summary_table) <- NULL
+  
+  write.csv(
+    summary_table,
+    file.path(root, "All_cohorts_fixed_model_metrics.csv"),
+    row.names = FALSE,
+    na = ""
+  )
+}
+
+if (length(status_rows)) {
+  status_table <- do.call(rbind, status_rows)
+  rownames(status_table) <- NULL
+  
+  write.csv(
+    status_table,
+    file.path(root, "Analysis_run_status.csv"),
+    row.names = FALSE
+  )
+  
+  message("\n运行状态：")
+  print(status_table)
+}
+
+message(
+  "\n输出目录：",
+  normalizePath(root, winslash = "/", mustWork = FALSE)
+)
